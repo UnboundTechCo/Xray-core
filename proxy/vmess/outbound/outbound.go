@@ -25,6 +25,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -68,7 +69,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
-	err := retry.ExponentialBackoff(5, 200).On(func() error {
+	err := reality.Retry(rec.Destination, retry.ExponentialBackoff(5, 200)).On(func() error {
 		rawConn, err := dialer.Dial(ctx, rec.Destination)
 		if err != nil {
 			return err

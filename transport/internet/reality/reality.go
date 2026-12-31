@@ -206,7 +206,14 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	}
 	if !uConn.Verified {
 		errors.LogError(ctx, "REALITY: received real certificate (potential MITM or redirection)")
+		visit, short := refusals.refused(dest)
 		go func() {
+			if short {
+				defer closeSoon(uConn)
+			}
+			if !visit {
+				return
+			}
 			client := &http.Client{
 				Transport: &http2.Transport{
 					DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
@@ -216,6 +223,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 						return uConn, nil
 					},
 				},
+			}
+			if short {
+				client.Timeout = visitTimeout
 			}
 			prefix := []byte("https://" + uConn.ServerName)
 			maps.Lock()
@@ -288,6 +298,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 				}
 			}
 			get(true)
+			if short {
+				return
+			}
 			concurrency := int(crypto.RandBetween(config.SpiderY[2], config.SpiderY[3]))
 			for i := 0; i < concurrency; i++ {
 				go get(false)
@@ -297,6 +310,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
+	refusals.accepted(dest)
 	return uConn, nil
 }
 
