@@ -58,6 +58,12 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 		globalDialerMap = make(map[dialerConf]*XmuxManager)
 	}
 
+	if streamSettings.Closed {
+		client := createHTTPClient(dest, streamSettings)
+		common.Close(client)
+		return client, nil
+	}
+
 	key := dialerConf{dest, streamSettings}
 
 	xmuxManager, found := globalDialerMap[key]
@@ -115,7 +121,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
+	clientCtx, closeClient := context.WithCancel(context.Background())
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
+		ctxInner, cancel := context.WithCancel(ctxInner)
+		defer cancel()
+		defer context.AfterFunc(clientCtx, cancel)()
+
 		var conn net.Conn
 		var err error
 		if streamSettings.FinalMask != nil {
@@ -128,7 +139,9 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 		}
 
 		if realityConfig != nil {
-			return reality.UClient(conn, realityConfig, ctxInner, dest)
+			if conn, err = reality.UClient(conn, realityConfig, ctxInner, dest); err != nil {
+				return nil, err
+			}
 		}
 
 		if gotlsConfig != nil {
@@ -142,7 +155,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			}
 		}
 
-		return conn, nil
+		return &clientConn{conn, context.AfterFunc(clientCtx, func() { conn.Close() })}, nil
 	}
 
 	var keepAlivePeriod time.Duration
@@ -227,6 +240,8 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 				conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
 				if err != nil {
+					pktConn.Close()
+					tr.Close()
 					return nil, err
 				}
 				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
@@ -279,6 +294,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			Transport: transport,
 		},
 		httpVersion:    httpVersion,
+		closeConns:     closeClient,
 		uploadRawPool:  &sync.Pool{},
 		dialUploadConn: dialContext,
 	}
@@ -288,6 +304,26 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 func init() {
 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
+	common.Must(internet.RegisterTransportCloser(protocolName, closeClients))
+}
+
+// closeClients closes the clients of streamSettings.
+func closeClients(streamSettings *internet.MemoryStreamConfig) {
+	var managers []*XmuxManager
+	globalDialerAccess.Lock()
+	for settings := streamSettings; settings != nil; settings = settings.DownloadSettings {
+		settings.Closed = true
+		for conf, manager := range globalDialerMap {
+			if conf.MemoryStreamConfig == settings {
+				managers = append(managers, manager)
+				delete(globalDialerMap, conf)
+			}
+		}
+	}
+	globalDialerAccess.Unlock()
+	for _, manager := range managers {
+		manager.Close()
+	}
 }
 
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
@@ -357,6 +393,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.Penetrate {
 				streamSettings.DownloadSettings.SocketSettings = streamSettings.SocketSettings
 			}
+			streamSettings.DownloadSettings.Closed = streamSettings.Closed
 		}
 		globalDialerAccess.Unlock()
 		memory2 := streamSettings.DownloadSettings

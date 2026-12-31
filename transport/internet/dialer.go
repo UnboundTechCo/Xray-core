@@ -44,6 +44,27 @@ func RegisterTransportDialer(protocol string, dialer dialFunc) error {
 	return nil
 }
 
+// closeFunc closes the clients a transport keeps for the connections of streamSettings.
+type closeFunc func(streamSettings *MemoryStreamConfig)
+
+var transportCloserCache = make(map[string]closeFunc)
+
+// RegisterTransportCloser registers what closes the clients of a transport that shares them among connections.
+func RegisterTransportCloser(protocol string, closer closeFunc) error {
+	if _, found := transportCloserCache[protocol]; found {
+		return errors.New(protocol, " closer already registered")
+	}
+	transportCloserCache[protocol] = closer
+	return nil
+}
+
+// CloseTransport closes what the connections of an outbound share. No connection can be dialed with its streamSettings afterwards.
+func CloseTransport(streamSettings *MemoryStreamConfig) {
+	if closer := transportCloserCache[streamSettings.ProtocolName]; closer != nil {
+		closer(streamSettings)
+	}
+}
+
 // Dial dials a internet connection towards the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *MemoryStreamConfig) (stat.Connection, error) {
 	if dest.Network == net.Network_TCP {

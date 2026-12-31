@@ -35,6 +35,8 @@ type DefaultDialerClient struct {
 	client          *http.Client
 	closed          atomic.Bool
 	httpVersion     string
+	// closes the connections of HTTP/1.1 and HTTP/2, and ends their dials
+	closeConns context.CancelFunc
 	// pool of net.Conn, created using dialUploadConn
 	uploadRawPool  *sync.Pool
 	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
@@ -49,8 +51,13 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	// and we can unblock the Dial function and print correct net addresses in
 	// logs
 	gotConn := done.New()
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	// the request outlives ctx, but only once it has a connection: a server
+	// that never answers the handshake would hold the caller for good
+	reqCtx, cancelReq := context.WithCancel(context.WithoutCancel(ctx))
+	outlive := context.AfterFunc(ctx, cancelReq)
+	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
 		GotConn: func(connInfo httptrace.GotConnInfo) {
+			outlive()
 			remoteAddr = connInfo.Conn.RemoteAddr()
 			localAddr = connInfo.Conn.LocalAddr()
 			gotConn.Close()
@@ -61,8 +68,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	if body != nil {
 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
 	}
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, body)
+	req, err := http.NewRequestWithContext(reqCtx, method, url, body)
 	if err != nil {
+		cancelReq()
 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 		return nil, nil, nil, err
 	}
@@ -72,7 +80,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	go func() {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			if !uploadOnly { // stream-down is enough
+			if !uploadOnly && reqCtx.Err() == nil { // stream-down is enough
 				c.closed.Store(true)
 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
 			}
@@ -178,13 +186,24 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	return nil
 }
 
-// HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
 func (c *DefaultDialerClient) Close() error {
+	c.closeConns()
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		h3Transport.Close()
 	}
 	return nil
+}
+
+// clientConn is a connection that closes with its client.
+type clientConn struct {
+	net.Conn
+	forget func() bool
+}
+
+func (c *clientConn) Close() error {
+	c.forget()
+	return c.Conn.Close()
 }
 
 type WaitReadCloser struct {

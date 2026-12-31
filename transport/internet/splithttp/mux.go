@@ -59,6 +59,14 @@ func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxMan
 	}
 }
 
+// Close closes the clients, also those with running requests.
+func (m *XmuxManager) Close() error {
+	for _, xmuxClient := range m.xmuxClients {
+		common.Close(xmuxClient.XmuxConn)
+	}
+	return nil
+}
+
 func (m *XmuxManager) newXmuxClient() *XmuxClient {
 	xmuxClient := &XmuxClient{
 		XmuxConn:  m.newConnFunc(),

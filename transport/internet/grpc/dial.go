@@ -36,6 +36,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 func init() {
 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
+	common.Must(internet.RegisterTransportCloser(protocolName, closeClients))
 }
 
 type dialerConf struct {
@@ -78,6 +79,9 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	globalDialerAccess.Lock()
 	defer globalDialerAccess.Unlock()
 
+	if streamSettings.Closed {
+		return nil, errors.New("outbound closed")
+	}
 	if globalDialerMap == nil {
 		globalDialerMap = make(map[dialerConf]*grpc.ClientConn)
 	}
@@ -196,9 +200,27 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 		}
 		setUserAgent(conn, userAgent)
 		conn.Connect()
+		globalDialerMap[dialerConf{dest, streamSettings}] = conn
 	}
-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
 	return conn, err
+}
+
+// closeClients closes the clients of streamSettings. A client that can't reach its server goes on dialing it otherwise,
+// until nobody has used it for half an hour.
+func closeClients(streamSettings *internet.MemoryStreamConfig) {
+	var clients []*grpc.ClientConn
+	globalDialerAccess.Lock()
+	streamSettings.Closed = true
+	for conf, client := range globalDialerMap {
+		if conf.MemoryStreamConfig == streamSettings {
+			clients = append(clients, client)
+			delete(globalDialerMap, conf)
+		}
+	}
+	globalDialerAccess.Unlock()
+	for _, client := range clients {
+		client.Close()
+	}
 }
 
 // setUserAgent overrides the user-agent on a ClientConn to remove the
