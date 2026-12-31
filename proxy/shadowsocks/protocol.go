@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -204,6 +205,13 @@ func WriteTCPResponse(request *protocol.RequestHeader, writer io.Writer) (buf.Wr
 	return account.Cipher.NewEncryptionWriter(account.Key, iv, writer)
 }
 
+// errPacketTooLarge says that a UDP packet doesn't fit into a buffer with what
+// Shadowsocks adds to it.
+var errPacketTooLarge = goerrors.New("UDP packet too large for Shadowsocks")
+
+// aeadOverhead is the size of the tag, the same for all AEAD ciphers here.
+const aeadOverhead = 16
+
 func EncodeUDPPacket(request *protocol.RequestHeader, payload []byte) (*buf.Buffer, error) {
 	user := request.User
 	account := user.Account.(*MemoryAccount)
@@ -215,12 +223,22 @@ func EncodeUDPPacket(request *protocol.RequestHeader, payload []byte) (*buf.Buff
 	}
 
 	if err := addrParser.WriteAddressPort(buffer, request.Address, request.Port); err != nil {
+		buffer.Release()
 		return nil, errors.New("failed to write address").Base(err)
 	}
 
+	room := int(buffer.Available())
+	if account.Cipher.IsAEAD() {
+		room -= aeadOverhead
+	}
+	if len(payload) > room {
+		buffer.Release()
+		return nil, errPacketTooLarge
+	}
 	buffer.Write(payload)
 
 	if err := account.Cipher.EncodePacket(account.Key, buffer); err != nil {
+		buffer.Release()
 		return nil, errors.New("failed to encrypt UDP payload").Base(err)
 	}
 
@@ -326,6 +344,12 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 		packet, err := EncodeUDPPacket(request, b.Bytes())
 		b.Release()
+		if goerrors.Is(err, errPacketTooLarge) {
+			// Only this packet is lost, as on any network it doesn't fit.
+			// An error would end the connection, and lose those behind it.
+			errors.LogInfoInner(context.Background(), err, "dropped a UDP packet")
+			continue
+		}
 		if err != nil {
 			buf.ReleaseMulti(mb)
 			return err
