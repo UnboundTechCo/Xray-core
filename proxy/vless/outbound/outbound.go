@@ -255,6 +255,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	case vless.XRV:
 		ob.CanSpliceCopy = 2
 		switch request.Command {
+		case protocol.RequestCommandUDP:
+			// Goes on as XUDP, see below. UDP/443 was rejected above.
 		case protocol.RequestCommandMux:
 			fallthrough // let server break Mux connections that contain TCP requests
 		case protocol.RequestCommandTCP, protocol.RequestCommandRvs:
